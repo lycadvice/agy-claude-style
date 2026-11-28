@@ -3938,6 +3938,7 @@
   }
 
   function unmountRightSidebar() {
+    stopRailVcsWatch();
     if (railState.copyTimer) {
       clearTimeout(railState.copyTimer);
       railState.copyTimer = 0;
@@ -3949,6 +3950,10 @@
     if (railState.reopenBtn) {
       railState.reopenBtn.remove();
       railState.reopenBtn = null;
+    }
+    if (railState.topBarEl) {
+      railState.topBarEl.remove();
+      railState.topBarEl = null;
     }
     if (railState.topToggleBtn) {
       railState.topToggleBtn.remove();
@@ -3968,7 +3973,7 @@
       el.removeAttribute('data-ag-cs-has-rail');
       el.style.removeProperty('--ag-cs-rail-w');
     });
-    document.querySelectorAll('.ag-cs-right-rail, .ag-cs-rail-reopen-btn, .ag-cs-rail-top-toggle').forEach((n) => n.remove());
+    document.querySelectorAll('.ag-cs-right-rail, .ag-cs-rail-reopen-btn, .ag-cs-rail-float-bar, .ag-cs-rail-top-toggle').forEach((n) => n.remove());
     const html = document.documentElement;
     if (html) {
       html.removeAttribute('data-ag-cs-right-rail');
@@ -4133,7 +4138,11 @@
         scheduleSync();
       } else if (act === 'more-lines' || act === 'retry-diff') {
         if (act === 'more-lines') railState.shownLines += 120;
-        else railDiffCache.delete(btn.getAttribute('data-cache-key'));
+        else {
+          const ck = btn.getAttribute('data-cache-key');
+          railDiffCache.delete(ck);
+          railGitDiffCache.delete(ck);
+        }
         railState.renderKey = '';
         scheduleSync();
       } else if (act === 'attach') {
@@ -4185,36 +4194,471 @@
     }).join('');
   }
 
+  const railGitDiffCache = new Map();
+
+  function computeGitFinalDiffLines(oldText, newText, maxOut = 320) {
+    const oldLines = oldText ? String(oldText).replace(/\r\n/g, '\n').split('\n') : [];
+    const newLines = newText ? String(newText).replace(/\r\n/g, '\n').split('\n') : [];
+    if (oldLines.length === 0 && newLines.length === 0) return [];
+    if (oldLines.length === 0) {
+      return newLines.slice(0, maxOut).map((t, i) => ({ type: 'add', lineNo: i + 1, text: '+' + t }));
+    }
+    if (newLines.length === 0) {
+      return oldLines.slice(0, maxOut).map((t, i) => ({ type: 'del', lineNo: i + 1, text: '-' + t }));
+    }
+
+    // Fast anchor-split line diff: finds unique matching lines to split large files into small regions,
+    // then emits exact hunks with 2 context lines around every change.
+    const ops = [];
+    const diffRange = (oStart, oEnd, nStart, nEnd) => {
+      while (oStart < oEnd && nStart < nEnd && oldLines[oStart] === newLines[nStart]) {
+        ops.push({ type: 'ctx', oldNo: oStart + 1, newNo: nStart + 1, text: oldLines[oStart] });
+        oStart++;
+        nStart++;
+      }
+      const tail = [];
+      while (oEnd > oStart && nEnd > nStart && oldLines[oEnd - 1] === newLines[nEnd - 1]) {
+        tail.push({ type: 'ctx', oldNo: oEnd, newNo: nEnd, text: oldLines[oEnd - 1] });
+        oEnd--;
+        nEnd--;
+      }
+      const oLen = oEnd - oStart;
+      const nLen = nEnd - nStart;
+      if (oLen === 0) {
+        for (let j = nStart; j < nEnd; j++) ops.push({ type: 'add', newNo: j + 1, text: newLines[j] });
+      } else if (nLen === 0) {
+        for (let i = oStart; i < oEnd; i++) ops.push({ type: 'del', oldNo: i + 1, text: oldLines[i] });
+      } else if (oLen * nLen <= 120000) {
+        // Exact LCS DP on small region
+        const cols = nLen + 1;
+        const dp = new Int32Array((oLen + 1) * cols);
+        for (let i = oLen - 1; i >= 0; i--) {
+          const row = i * cols;
+          const nextRow = (i + 1) * cols;
+          const ol = oldLines[oStart + i];
+          for (let j = nLen - 1; j >= 0; j--) {
+            dp[row + j] = ol === newLines[nStart + j]
+              ? dp[nextRow + j + 1] + 1
+              : Math.max(dp[nextRow + j], dp[row + j + 1]);
+          }
+        }
+        let i = 0;
+        let j = 0;
+        while (i < oLen && j < nLen) {
+          if (oldLines[oStart + i] === newLines[nStart + j]) {
+            ops.push({ type: 'ctx', oldNo: oStart + i + 1, newNo: nStart + j + 1, text: oldLines[oStart + i] });
+            i++;
+            j++;
+          } else if (dp[(i + 1) * cols + j] >= dp[i * cols + j + 1]) {
+            ops.push({ type: 'del', oldNo: oStart + i + 1, text: oldLines[oStart + i] });
+            i++;
+          } else {
+            ops.push({ type: 'add', newNo: nStart + j + 1, text: newLines[nStart + j] });
+            j++;
+          }
+        }
+        while (i < oLen) { ops.push({ type: 'del', oldNo: oStart + i + 1, text: oldLines[oStart + i] }); i++; }
+        while (j < nLen) { ops.push({ type: 'add', newNo: nStart + j + 1, text: newLines[nStart + j] }); j++; }
+      } else {
+        // Split on unique anchor lines (patience heuristic)
+        const oCount = new Map();
+        const oPos = new Map();
+        for (let i = oStart; i < oEnd; i++) {
+          const ln = oldLines[i];
+          oCount.set(ln, (oCount.get(ln) || 0) + 1);
+          oPos.set(ln, i);
+        }
+        const nCount = new Map();
+        const nPos = new Map();
+        for (let j = nStart; j < nEnd; j++) {
+          const ln = newLines[j];
+          nCount.set(ln, (nCount.get(ln) || 0) + 1);
+          nPos.set(ln, j);
+        }
+        const anchors = [];
+        for (let j = nStart; j < nEnd; j++) {
+          const ln = newLines[j];
+          if (oCount.get(ln) === 1 && nCount.get(ln) === 1) {
+            anchors.push([oPos.get(ln), j]);
+          }
+        }
+        // Longest increasing subsequence on old index
+        const seq = [];
+        if (anchors.length > 0) {
+          const tails = [];
+          const prev = new Int32Array(anchors.length).fill(-1);
+          for (let k = 0; k < anchors.length; k++) {
+            const val = anchors[k][0];
+            let lo = 0;
+            let hi = tails.length;
+            while (lo < hi) {
+              const mid = (lo + hi) >> 1;
+              if (anchors[tails[mid]][0] < val) lo = mid + 1;
+              else hi = mid;
+            }
+            if (lo > 0) prev[k] = tails[lo - 1];
+            tails[lo] = k;
+          }
+          for (let k = tails[tails.length - 1]; k >= 0; k = prev[k]) seq.push(anchors[k]);
+          seq.reverse();
+        }
+        if (seq.length > 0) {
+          let curO = oStart;
+          let curN = nStart;
+          for (const [ao, an] of seq) {
+            diffRange(curO, ao, curN, an);
+            ops.push({ type: 'ctx', oldNo: ao + 1, newNo: an + 1, text: oldLines[ao] });
+            curO = ao + 1;
+            curN = an + 1;
+          }
+          diffRange(curO, oEnd, curN, nEnd);
+        } else {
+          for (let i = oStart; i < oEnd; i++) ops.push({ type: 'del', oldNo: i + 1, text: oldLines[i] });
+          for (let j = nStart; j < nEnd; j++) ops.push({ type: 'add', newNo: j + 1, text: newLines[j] });
+        }
+      }
+      for (let t = tail.length - 1; t >= 0; t--) ops.push(tail[t]);
+    };
+
+    diffRange(0, oldLines.length, 0, newLines.length);
+
+    // Build compact hunks with 2 context lines around every add/del
+    const changedIdxs = [];
+    for (let i = 0; i < ops.length; i++) {
+      if (ops[i].type !== 'ctx') changedIdxs.push(i);
+    }
+    if (changedIdxs.length === 0) return [];
+    const ranges = [];
+    for (const idx of changedIdxs) {
+      const lo = Math.max(0, idx - 2);
+      const hi = Math.min(ops.length - 1, idx + 2);
+      if (ranges.length > 0 && lo <= ranges[ranges.length - 1][1] + 1) {
+        ranges[ranges.length - 1][1] = Math.max(ranges[ranges.length - 1][1], hi);
+      } else {
+        ranges.push([lo, hi]);
+      }
+    }
+    const out = [];
+    for (let r = 0; r < ranges.length && out.length < maxOut; r++) {
+      const [lo, hi] = ranges[r];
+      const firstOp = ops[lo];
+      const hdrLn = firstOp.newNo || firstOp.oldNo || 1;
+      if (r > 0) out.push({ type: 'hdr', lineNo: '', text: `@@ L${hdrLn} @@` });
+      for (let i = lo; i <= hi && out.length < maxOut; i++) {
+        const op = ops[i];
+        if (op.type === 'add') out.push({ type: 'add', lineNo: op.newNo, text: '+' + op.text });
+        else if (op.type === 'del') out.push({ type: 'del', lineNo: op.oldNo, text: '-' + op.text });
+        else out.push({ type: 'ctx', lineNo: op.newNo, text: ' ' + op.text });
+      }
+    }
+    return out;
+  }
+
+  const IMAGE_EXT_MIME = {
+    png: 'image/png',
+    jpg: 'image/jpeg',
+    jpeg: 'image/jpeg',
+    gif: 'image/gif',
+    webp: 'image/webp',
+    svg: 'image/svg+xml',
+    ico: 'image/x-icon',
+    bmp: 'image/bmp',
+    avif: 'image/avif',
+  };
+
+  function getImageMimeForPath(filePath) {
+    const m = String(filePath || '').toLowerCase().match(/\.([a-z0-9]+)$/);
+    return m ? IMAGE_EXT_MIME[m[1]] || '' : '';
+  }
+
+  function bytesToBase64(bytes) {
+    let bin = '';
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }
+    return typeof btoa === 'function' ? btoa(bin) : '';
+  }
+
+  function decodeRpcFileContent(raw, filePath) {
+    const imgMime = getImageMimeForPath(filePath);
+    if (!raw) return { text: '', binary: false, imageUrl: '', byteLength: 0 };
+    if (typeof raw === 'string') {
+      if (imgMime === 'image/svg+xml') {
+        const b64 = typeof btoa === 'function' ? btoa(unescape(encodeURIComponent(raw))) : '';
+        return { text: raw, binary: false, imageUrl: b64 ? `data:image/svg+xml;base64,${b64}` : '', byteLength: raw.length };
+      }
+      return { text: raw, binary: raw.slice(0, 512).includes('\u0000'), imageUrl: '', byteLength: raw.length };
+    }
+    if (raw instanceof Uint8Array || ArrayBuffer.isView(raw)) {
+      const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+      if (imgMime && bytes.length > 0 && bytes.length <= 8 * 1024 * 1024) {
+        const b64 = bytesToBase64(bytes);
+        return { text: '', binary: true, imageUrl: b64 ? `data:${imgMime};base64,${b64}` : '', byteLength: bytes.length };
+      }
+      const checkLen = Math.min(bytes.length, 512);
+      for (let i = 0; i < checkLen; i++) {
+        if (bytes[i] === 0) return { text: '', binary: true, imageUrl: '', byteLength: bytes.length };
+      }
+      const text = typeof TextDecoder === 'function' ? new TextDecoder('utf-8').decode(bytes) : '';
+      return { text, binary: false, imageUrl: '', byteLength: bytes.length };
+    }
+    return { text: String(raw), binary: false, imageUrl: '', byteLength: 0 };
+  }
+
+  function getRailGitFinalDiff(file) {
+    const cleanWs = railVcsState.wsPath;
+    const commitId = railVcsState.commitId;
+    if (!cleanWs || !railVcsState.ready || !file?.path) return null;
+    const key = `git:${cleanWs}:${commitId}:${file.path}:${file.kind}:${file.addedLines}:${file.deletedLines}`;
+    const cached = railGitDiffCache.get(key);
+    if (cached) return { ...cached, key };
+    if (typeof cachedSvc?.readFile !== 'function') return null;
+
+    const entry = { loading: true, lines: [], incomplete: false };
+    railGitDiffCache.set(key, entry);
+    const wsUri = cleanWs.startsWith('file://') ? cleanWs : 'file://' + encodeURI(cleanWs);
+    const fileUri = file.path.startsWith('file://') ? file.path : 'file://' + encodeURI(file.path);
+
+    const readCur = file.kind === 'D'
+      ? Promise.resolve({ text: '', binary: false, imageUrl: '', byteLength: 0 })
+      : cachedSvc.readFile({ uri: fileUri }).then((r) => decodeRpcFileContent(r?.content, file.path)).catch(() => ({ text: '', binary: false, imageUrl: '', byteLength: 0 }));
+    const readHead = file.kind === 'A' || !commitId || typeof cachedSvc?.getVersionControlFileContent !== 'function'
+      ? Promise.resolve({ text: '', binary: false, imageUrl: '', byteLength: 0 })
+      : cachedSvc
+          .getVersionControlFileContent({ workspaceUri: wsUri, uri: fileUri, source: { case: 'commitId', value: commitId } })
+          .then((r) => decodeRpcFileContent(r?.content, file.path))
+          .catch(() => ({ text: '', binary: false, imageUrl: '', byteLength: 0 }));
+
+    Promise.all([readHead, readCur])
+      .then(([headDec, curDec]) => {
+        if (headDec.imageUrl || curDec.imageUrl) {
+          railGitDiffCache.set(key, {
+            loading: false,
+            lines: [],
+            incomplete: false,
+            binary: true,
+            imageBefore: headDec.imageUrl || '',
+            imageAfter: curDec.imageUrl || '',
+            byteLength: curDec.byteLength || headDec.byteLength || 0,
+          });
+        } else if (headDec.binary || curDec.binary) {
+          railGitDiffCache.set(key, { loading: false, lines: [], incomplete: false, binary: true });
+        } else {
+          const lines = computeGitFinalDiffLines(headDec.text, curDec.text, 600);
+          railGitDiffCache.set(key, { loading: false, lines, incomplete: false, binary: false });
+        }
+        if (!destroyed) {
+          railState.renderKey = '';
+          scheduleSync();
+        }
+      })
+      .catch(() => {
+        railGitDiffCache.set(key, { loading: false, lines: [], incomplete: true, binary: false });
+        if (!destroyed) {
+          railState.renderKey = '';
+          scheduleSync();
+        }
+      });
+
+    return { ...entry, key };
+  }
+
   function renderRailFileDetail(cid, file, ui) {
     const history = file.history?.length ? file.history : [{ ...file, stepIdx: file.lastStepIdx ?? -1 }];
     const latest = history[history.length - 1];
     const full = railState.historyOpen;
     const edit = (full && history.find((item) => item.stepIdx === railState.selectedEditStep)) || latest;
     const turnLabel = (item) => item.turn > 0 ? ui.railTurnNumber.replace('{n}', item.turn) : '';
-    const detail = getRailEditDetail(cid, file, edit, full);
-    const limit = full ? railState.shownLines : 48;
+    const useFinalGit = !full && railVcsState.ready && railVcsState.wsPath;
+    const gitDetail = useFinalGit ? getRailGitFinalDiff(file) : null;
+    const detail = gitDetail || getRailEditDetail(cid, file, edit, full);
+    const limit = railState.shownLines;
     const lines = detail.lines.slice(0, limit);
     const more = Math.min(120, detail.lines.length - lines.length);
-    const editList = full ? `<div class="ag-cs-rail-edit-list" role="group" aria-label="${escapeHtml(ui.railAllEdits)}">
+    const hasHistory = Array.isArray(file.history) && file.history.length > 0;
+    const editList = full && hasHistory ? `<div class="ag-cs-rail-edit-list" role="group" aria-label="${escapeHtml(ui.railAllEdits)}">
       ${history.map((item, i) => `<button type="button" data-rail-act="select-edit" data-step="${item.stepIdx}"
         aria-pressed="${edit.stepIdx === item.stepIdx}">
         <span>${escapeHtml([ui.railEditNumber.replace('{n}', i + 1), turnLabel(item)].filter(Boolean).join(' · '))}</span>
         <span class="ag-cs-rail-diff-stat">+${item.addedLines} −${item.deletedLines}</span></button>`).reverse().join('')}</div>` : '';
-    const summary = full ? ui.railAllEdits : [ui.railLatestEdit, turnLabel(edit)].filter(Boolean).join(' · ');
+    const isZhFinal = String(getLang() || '').startsWith('zh') || getLang() === 'yue';
+    const finalLabel = isZhFinal ? '最终改动 (Git)' : 'Final diff (Git)';
+    const summary = full ? ui.railAllEdits : gitDetail ? finalLabel : [ui.railLatestEdit, turnLabel(edit)].filter(Boolean).join(' · ');
+    const imgPreviewHtml =
+      detail.imageBefore || detail.imageAfter
+        ? `<div class="ag-cs-rail-img-diff">
+            ${
+              detail.imageBefore && detail.imageAfter
+                ? `<div class="ag-cs-rail-img-pair">
+                    <figure class="ag-cs-rail-img-card is-del"><figcaption>${isZhFinal ? '修改前' : 'Before'}</figcaption><img src="${detail.imageBefore}" alt="${escapeHtml(file.baseName)}" /></figure>
+                    <figure class="ag-cs-rail-img-card is-add"><figcaption>${isZhFinal ? '修改后' : 'After'}</figcaption><img src="${detail.imageAfter}" alt="${escapeHtml(file.baseName)}" /></figure>
+                  </div>`
+                : `<figure class="ag-cs-rail-img-card ${detail.imageAfter ? 'is-add' : 'is-del'}">
+                    <img src="${detail.imageAfter || detail.imageBefore}" alt="${escapeHtml(file.baseName)}" />
+                    ${detail.byteLength > 0 ? `<figcaption>${(detail.byteLength / 1024).toFixed(1)} KB</figcaption>` : ''}
+                  </figure>`
+            }
+          </div>`
+        : '';
     return `<div class="ag-cs-rail-diff-detail">
       <div class="ag-cs-rail-diff-toolbar">
         <span>${escapeHtml(summary)}</span>
-        <button type="button" class="ag-cs-rail-underlink" data-rail-act="toggle-history" aria-expanded="${full}">${escapeHtml(full ? ui.railLatestEdit : ui.railAllEdits)}${full ? '' : ` (${history.length})`}</button>
+        ${hasHistory ? `<button type="button" class="ag-cs-rail-underlink" data-rail-act="toggle-history" aria-expanded="${full}">${escapeHtml(full ? (gitDetail ? finalLabel : ui.railLatestEdit) : ui.railAllEdits)}${full ? '' : ` (${history.length})`}</button>` : ''}
       </div>${editList}
+      ${imgPreviewHtml}
       ${lines.length ? `<div class="ag-cs-rail-hunk">${renderRailDiffLines(file, edit, lines, ui)}</div>` : ''}
       ${detail.loading ? `<div role="status" class="ag-cs-rail-empty">${escapeHtml(ui.railDiffLoading)}</div>` : ''}
-      ${!detail.loading && (detail.incomplete || !lines.length) ? `<div class="ag-cs-rail-empty">${escapeHtml(ui.railDiffUnavailable)}
+      ${!detail.loading && detail.binary && !imgPreviewHtml ? `<div class="ag-cs-rail-empty">${isZhFinal ? '二进制文件（无文本 Diff）' : 'Binary file (no text diff)'}</div>` : ''}
+      ${!detail.loading && !detail.binary && (detail.incomplete || !lines.length) ? `<div class="ag-cs-rail-empty">${escapeHtml(ui.railDiffUnavailable)}
         ${detail.key ? `<button type="button" class="ag-cs-rail-underlink" data-rail-act="retry-diff" data-cache-key="${escapeHtml(detail.key)}">${escapeHtml(ui.railRetry)}</button>` : ''}</div>` : ''}
-      ${full && more > 0 ? `<button type="button" class="ag-cs-rail-underlink" data-rail-act="more-lines">${escapeHtml(ui.railMoreLines.replace('{n}', more))}</button>` : ''}
+      ${more > 0 ? `<button type="button" class="ag-cs-rail-underlink" data-rail-act="more-lines">${escapeHtml(ui.railMoreLines.replace('{n}', more))}</button>` : ''}
       <div class="ag-cs-rail-cc-diff-links">
         <button type="button" class="ag-cs-rail-underlink" data-rail-act="attach" data-rel-path="${escapeHtml(file.relPath)}">${escapeHtml(ui.railAttachBtn)}</button>
         ${edit.turn > 0 ? `<button type="button" class="ag-cs-rail-underlink" data-rail-act="jump-turn" data-turn="${edit.turn}">${escapeHtml(ui.railLocateBtn)} #T${edit.turn}</button>` : ''}
       </div></div>`;
+  }
+
+  const railVcsState = {
+    wsPath: '',
+    controller: null,
+    ready: false,
+    files: [],
+    totals: { files: 0, addedLines: 0, deletedLines: 0 },
+    branch: '',
+    commitId: '',
+  };
+
+  function stopRailVcsWatch() {
+    if (railVcsState.controller) {
+      try {
+        railVcsState.controller.abort();
+      } catch {}
+      railVcsState.controller = null;
+    }
+    railVcsState.wsPath = '';
+    railVcsState.ready = false;
+    railVcsState.files = [];
+    railVcsState.totals = { files: 0, addedLines: 0, deletedLines: 0 };
+  }
+
+  function normalizeVcsFileUri(uri) {
+    if (!uri) return '';
+    let s = String(uri).trim();
+    if (s.startsWith('file://')) {
+      s = s.slice(7);
+      try {
+        s = decodeURIComponent(s);
+      } catch {}
+    }
+    return s;
+  }
+
+  function ensureRailVcsWatch(wsPath) {
+    const cleanWs = String(wsPath || '').trim().replace(/\/+$/, '');
+    if (!cleanWs || typeof cachedSvc?.watchVersionControlState !== 'function' || typeof AbortController !== 'function') {
+      return;
+    }
+    if (railVcsState.wsPath === cleanWs && railVcsState.controller) return;
+    stopRailVcsWatch();
+    railVcsState.wsPath = cleanWs;
+    const ac = new AbortController();
+    railVcsState.controller = ac;
+    const wsUri = cleanWs.startsWith('file://') ? cleanWs : 'file://' + encodeURI(cleanWs);
+    (async () => {
+      try {
+        const stream = cachedSvc.watchVersionControlState({ workspaceUri: wsUri }, { signal: ac.signal });
+        for await (const msg of stream) {
+          if (destroyed || ac.signal.aborted || railVcsState.controller !== ac) break;
+          const st = msg?.state;
+          if (!st || typeof st !== 'object') continue;
+          const byPath = new Map();
+          const addList = (list) => {
+            if (!Array.isArray(list)) return;
+            for (const item of list) {
+              const p = normalizeVcsFileUri(item?.uri || item?.path || '');
+              if (!p || /\/\.gemini\/antigravity\/brain\//.test(p)) continue;
+              const op = Number(item?.operation || 0);
+              const kind = op === 1 ? 'A' : op === 3 ? 'D' : 'M';
+              const add = Number(item?.stats?.additions || 0);
+              const del = Number(item?.stats?.deletions || 0);
+              const prev = byPath.get(p);
+              if (!prev) {
+                const rel = p.startsWith(cleanWs + '/') ? p.slice(cleanWs.length + 1) : p;
+                const baseName = rel.split('/').pop() || rel;
+                byPath.set(p, { path: p, relPath: rel, baseName, kind, addedLines: add, deletedLines: del });
+              } else {
+                prev.addedLines = Math.max(prev.addedLines, add);
+                prev.deletedLines = Math.max(prev.deletedLines, del);
+                if (kind === 'D') prev.kind = 'D';
+              }
+            }
+          };
+          addList(st.stagedChanges);
+          addList(st.workingDirectoryChanges);
+          const files = Array.from(byPath.values());
+          let addedSum = 0;
+          let deletedSum = 0;
+          for (const f of files) {
+            addedSum += f.addedLines;
+            deletedSum += f.deletedLines;
+          }
+          railVcsState.files = files;
+          railVcsState.totals = { files: files.length, addedLines: addedSum, deletedLines: deletedSum };
+          railVcsState.branch = String(st.currentRef || '');
+          railVcsState.commitId = String(st.activeCommitId || '');
+          railVcsState.ready = true;
+          railGitDiffCache.clear();
+          railState.renderKey = '';
+          scheduleSync();
+        }
+      } catch {
+        if (railVcsState.controller === ac) {
+          railVcsState.controller = null;
+        }
+      }
+    })();
+  }
+
+  function resolveEffectiveChangedFiles(d, wsPath) {
+    const trajFiles = Array.isArray(d?.changedFiles) ? d.changedFiles : [];
+    const trajTotals = d?.changedTotals || { files: trajFiles.length, addedLines: 0, deletedLines: 0 };
+    const cleanWs = String(wsPath || '').trim().replace(/\/+$/, '');
+    if (!cleanWs || !railVcsState.ready || railVcsState.wsPath !== cleanWs) {
+      return { files: trajFiles, totals: trajTotals };
+    }
+    const trajByPath = new Map();
+    for (const tf of trajFiles) {
+      if (tf?.path) trajByPath.set(tf.path, tf);
+    }
+    const merged = railVcsState.files.map((gf) => {
+      const tf = trajByPath.get(gf.path);
+      if (tf) {
+        return {
+          ...tf,
+          relPath: gf.relPath || tf.relPath,
+          baseName: gf.baseName || tf.baseName,
+          kind: gf.kind || tf.kind,
+          addedLines: gf.addedLines,
+          deletedLines: gf.deletedLines,
+        };
+      }
+      return {
+        path: gf.path,
+        relPath: gf.relPath,
+        baseName: gf.baseName,
+        kind: gf.kind,
+        edits: 1,
+        addedLines: gf.addedLines,
+        deletedLines: gf.deletedLines,
+        firstStepIdx: -1,
+        lastStepIdx: -1,
+        turn: 0,
+        diffLines: [],
+        history: [],
+      };
+    });
+    return { files: merged, totals: railVcsState.totals };
   }
 
   function visibleRailTasks(tasks) {
@@ -4267,81 +4711,78 @@
     const isLowCtx = Boolean((d.calls > 0 || ring.usedTokens > 0) && ring.contextRemainingPct <= 20);
 
     const isOpen = !shouldCollapse;
-    const changedFilesTop = Array.isArray(d.changedFiles) ? d.changedFiles : [];
+    const wsPathTop = String(d.workspacePath || '').trim();
+    if (wsPathTop) ensureRailVcsWatch(wsPathTop);
+    const { files: changedFilesTop, totals: changedTotalsTop } = resolveEffectiveChangedFiles(d, wsPathTop);
 
-    // Mount Details (≡) and Changes (±) toggle buttons on the leftmost side of Antigravity's native sidebar button row
-    const auxBtn = document.querySelector('[data-testid="toggle-aux-sidebar"]');
-    const auxRow = auxBtn?.parentElement || null;
-    let hasTopToggle = false;
-    if (auxRow && typeof auxRow.insertBefore === 'function') {
-      hasTopToggle = true;
-      const makeOrPlaceTopBtn = (stateKey, viewName) => {
-        let btn = railState[stateKey];
-        if (!btn || btn.parentElement !== auxRow) {
-          btn?.remove();
-          btn = document.createElement('button');
-          btn.type = 'button';
-          btn.className = 'ag-cs-rail-top-toggle';
-          btn.setAttribute('data-ag-no-i18n', '');
-          btn.setAttribute('data-rail-view', viewName);
-          btn.addEventListener('click', (ev) => {
-            ev.stopPropagation();
-            const currentlyOpen = Boolean(railState.el && railState.el.parentElement);
-            const nativeOpen = isNativeAuxSidebarOpen();
-            if (!nativeOpen && currentlyOpen && railState.activeView === viewName) {
-              railState.collapsed = true;
-              railState.forceOpen = false;
-            } else {
-              railState.activeView = viewName;
-              // The native toggle hides its pane while retaining the selected tab and its draft.
-              if (nativeOpen) document.querySelector('[data-testid="toggle-aux-sidebar"]')?.click();
-              railState.collapsed = false;
-              railState.forceOpen = true;
-              railState.renderKey = '';
-            }
-            saveRightRailPrefs();
-            scheduleSync();
-          });
-          railState[stateKey] = btn;
-        }
-        return btn;
-      };
-
-      const detailsBtn = makeOrPlaceTopBtn('topToggleBtn', 'details');
-      const diffBtn = makeOrPlaceTopBtn('topDiffBtn', 'diff');
-      // Keep order: [detailsBtn, diffBtn, ...native buttons]
-      if (auxRow.children[0] !== detailsBtn) auxRow.insertBefore(detailsBtn, auxRow.firstChild || auxBtn);
-      if (auxRow.children[1] !== diffBtn) auxRow.insertBefore(diffBtn, detailsBtn.nextSibling || auxBtn);
-
-      const detailsActive = isOpen && railState.activeView === 'details';
-      detailsBtn.className = detailsActive ? 'ag-cs-rail-top-toggle is-active' : 'ag-cs-rail-top-toggle';
-      detailsBtn.setAttribute('aria-pressed', detailsActive ? 'true' : 'false');
-      detailsBtn.setAttribute('title', detailsActive ? (ui.railCollapseTitle || 'Collapse sidebar') : (ui.railExpandTitle || 'Session details'));
-      if (isRunningNow && !detailsActive) detailsBtn.setAttribute('data-rail-running', '1');
-      else detailsBtn.removeAttribute('data-rail-running');
-      if (isLowCtx && !detailsActive) detailsBtn.setAttribute('data-rail-low', ring.contextRemainingPct <= 10 ? 'danger' : 'warn');
-      else detailsBtn.removeAttribute('data-rail-low');
-      const detailsHtml = `${SVG_ICONS.list}<span class="ag-cs-rail-reopen-dot" aria-hidden="true"></span>`;
-      if (detailsBtn.innerHTML !== detailsHtml) detailsBtn.innerHTML = detailsHtml;
-
-      const diffActive = isOpen && railState.activeView === 'diff';
-      diffBtn.className = diffActive ? 'ag-cs-rail-top-toggle is-active' : 'ag-cs-rail-top-toggle';
-      diffBtn.setAttribute('aria-pressed', diffActive ? 'true' : 'false');
-      diffBtn.setAttribute('title', ui.railDiffTitle || 'Changed files');
-      diffBtn.setAttribute('aria-label', changedFilesTop.length ? ui.railFileCount.replace('{n}', changedFilesTop.length) : ui.railDiffTitle);
-      const diffBadge = changedFilesTop.length > 0 && !diffActive ? `<span class="ag-cs-rail-top-badge">${changedFilesTop.length}</span>` : '';
-      const diffHtml = `${SVG_ICONS.diff}${diffBadge}`;
-      if (diffBtn.innerHTML !== diffHtml) diffBtn.innerHTML = diffHtml;
-    } else {
-      if (railState.topToggleBtn) {
-        railState.topToggleBtn.remove();
-        railState.topToggleBtn = null;
-      }
-      if (railState.topDiffBtn) {
-        railState.topDiffBtn.remove();
-        railState.topDiffBtn = null;
-      }
+    // Mount Details (≡) and Changes (±) toggle buttons at the top-right corner of the conversation view (independent of native sidebar titlebar)
+    let topBar = railState.topBarEl;
+    if (!topBar || topBar.parentElement !== mainCv) {
+      topBar?.remove();
+      topBar = document.createElement('div');
+      topBar.className = 'ag-cs-rail-float-bar';
+      topBar.setAttribute('data-ag-no-i18n', '');
+      mainCv.appendChild(topBar);
+      railState.topBarEl = topBar;
     }
+    const makeOrPlaceTopBtn = (stateKey, viewName) => {
+      let btn = railState[stateKey];
+      if (!btn || btn.parentElement !== topBar) {
+        btn?.remove();
+        btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'ag-cs-rail-top-toggle';
+        btn.setAttribute('data-ag-no-i18n', '');
+        btn.setAttribute('data-rail-view', viewName);
+        btn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          const currentlyOpen = Boolean(railState.el && railState.el.parentElement);
+          const nativeOpen = isNativeAuxSidebarOpen();
+          if (!nativeOpen && currentlyOpen && railState.activeView === viewName) {
+            railState.collapsed = true;
+            railState.forceOpen = false;
+          } else {
+            railState.activeView = viewName;
+            // The native toggle hides its pane while retaining the selected tab and its draft.
+            if (nativeOpen) document.querySelector('[data-testid="toggle-aux-sidebar"]')?.click();
+            railState.collapsed = false;
+            railState.forceOpen = true;
+            railState.renderKey = '';
+          }
+          saveRightRailPrefs();
+          scheduleSync();
+        });
+        topBar.appendChild(btn);
+        railState[stateKey] = btn;
+      }
+      return btn;
+    };
+
+    const detailsBtn = makeOrPlaceTopBtn('topToggleBtn', 'details');
+    const diffBtn = makeOrPlaceTopBtn('topDiffBtn', 'diff');
+    if (topBar.children[0] !== detailsBtn) topBar.insertBefore(detailsBtn, topBar.firstChild);
+    if (topBar.children[1] !== diffBtn) topBar.insertBefore(diffBtn, detailsBtn.nextSibling);
+
+    const detailsActive = isOpen && railState.activeView === 'details';
+    detailsBtn.className = detailsActive ? 'ag-cs-rail-top-toggle is-active' : 'ag-cs-rail-top-toggle';
+    detailsBtn.setAttribute('aria-pressed', detailsActive ? 'true' : 'false');
+    detailsBtn.setAttribute('title', detailsActive ? (ui.railCollapseTitle || 'Collapse sidebar') : (ui.railExpandTitle || 'Session details'));
+    if (isRunningNow && !detailsActive) detailsBtn.setAttribute('data-rail-running', '1');
+    else detailsBtn.removeAttribute('data-rail-running');
+    if (isLowCtx && !detailsActive) detailsBtn.setAttribute('data-rail-low', ring.contextRemainingPct <= 10 ? 'danger' : 'warn');
+    else detailsBtn.removeAttribute('data-rail-low');
+    const detailsHtml = `${SVG_ICONS.list}<span class="ag-cs-rail-reopen-dot" aria-hidden="true"></span>`;
+    if (detailsBtn.innerHTML !== detailsHtml) detailsBtn.innerHTML = detailsHtml;
+
+    const diffActive = isOpen && railState.activeView === 'diff';
+    diffBtn.className = diffActive ? 'ag-cs-rail-top-toggle is-active' : 'ag-cs-rail-top-toggle';
+    diffBtn.setAttribute('aria-pressed', diffActive ? 'true' : 'false');
+    diffBtn.setAttribute('title', ui.railDiffTitle || 'Changed files');
+    diffBtn.setAttribute('aria-label', changedFilesTop.length ? ui.railFileCount.replace('{n}', changedFilesTop.length) : ui.railDiffTitle);
+    const diffBadge = changedFilesTop.length > 0 && !diffActive ? `<span class="ag-cs-rail-top-badge">${changedFilesTop.length}</span>` : '';
+    const diffHtml = `${SVG_ICONS.diff}${diffBadge}`;
+    if (diffBtn.innerHTML !== diffHtml) diffBtn.innerHTML = diffHtml;
+    const hasTopToggle = true;
 
     if (shouldCollapse) {
       if (railState.el) {
@@ -4445,8 +4886,8 @@
     const activeTasks = visibleRailTasks(d.activeTasks);
     const subagents = Array.isArray(d.subagents) ? d.subagents : [];
     const activeSubs = subagents.filter((s) => s.isRunning).map((sub) => ({ ...sub, activeTasks: visibleRailTasks(sub.activeTasks) }));
-    const changedFiles = Array.isArray(d.changedFiles) ? d.changedFiles : [];
-    const changedTotals = d.changedTotals || { files: changedFiles.length, addedLines: 0, deletedLines: 0 };
+    const changedFiles = changedFilesTop;
+    const changedTotals = changedTotalsTop;
     const turns = Array.isArray(d.turnDetails) ? d.turnDetails : [];
     const quotaGroups = Array.isArray(cachedQuotaData?.groups) ? cachedQuotaData.groups : [];
     const topSteps = Array.isArray(d.topSteps) ? d.topSteps.slice(0, 5) : [];
@@ -7504,7 +7945,7 @@
     if (!el || !el.closest) return false;
     return Boolean(
       el.closest(
-        '.ag-cs-home-panel-seat, .ag-cs-ripple-host, .ag-cs-crab, .ag-cs-inline-stats, .ag-cs-quota-ring, .ag-cs-context-ring, .ag-cs-ctx-popover, .ag-cs-effort-popover, .ag-cs-perf-backdrop, .ag-cs-smooth-caret, .ag-cs-turn-bar, .ag-cs-hud-top-bar, .ag-cs-hud-bottom-bar, .ag-cs-hud-footer-chip, .ag-cs-right-rail, .ag-cs-rail-reopen-btn, .ag-cs-rail-top-toggle, #' +
+        '.ag-cs-home-panel-seat, .ag-cs-ripple-host, .ag-cs-crab, .ag-cs-inline-stats, .ag-cs-quota-ring, .ag-cs-context-ring, .ag-cs-ctx-popover, .ag-cs-effort-popover, .ag-cs-perf-backdrop, .ag-cs-smooth-caret, .ag-cs-turn-bar, .ag-cs-hud-top-bar, .ag-cs-hud-bottom-bar, .ag-cs-hud-footer-chip, .ag-cs-right-rail, .ag-cs-rail-reopen-btn, .ag-cs-rail-float-bar, .ag-cs-rail-top-toggle, #' +
           SETTINGS_SEC_ID +
           ', #ag-claude-style-css' +
           (FEATURE_OWN_SELECTORS.length ? ', ' + FEATURE_OWN_SELECTORS.join(', ') : '')

@@ -4923,10 +4923,12 @@ test('right persistent sidebar renders single-column sections, auto-yields to na
     assert.equal(html.getAttribute('data-ag-cs-hud-simplified'), 'on');
     assert.ok(rail.innerHTML.includes('npm run build'), 'Pinned running section shows active command');
     assert.ok(rail.innerHTML.includes('#T1') && rail.innerHTML.includes('#T2'), 'Turns section lists turns');
-    const topToggles = body.querySelectorAll('.ag-cs-rail-top-toggle');
-    assert.equal(topToggles.length, 2, 'Expected Details (≡) and Changes (±) icons in same row as toggle-aux-sidebar');
-    assert.equal(auxToggleBtn.parentElement.children[0], topToggles[0], 'Details icon must be leftmost');
-    assert.equal(auxToggleBtn.parentElement.children[1], topToggles[1], 'Changes icon must be second');
+    const floatBar = convView.querySelector('.ag-cs-rail-float-bar');
+    assert.ok(floatBar, 'Expected floating toggle bar in conversation-view top-right');
+    const topToggles = floatBar.querySelectorAll('.ag-cs-rail-top-toggle');
+    assert.equal(topToggles.length, 2, 'Expected Details (≡) and Changes (±) icons in top-right float bar');
+    assert.equal(floatBar.children[0], topToggles[0], 'Details icon must be first');
+    assert.equal(floatBar.children[1], topToggles[1], 'Changes icon must be second');
     // Click Changes (±) icon to view modified files, then click Details (≡) to return
     topToggles[1].dispatch('click');
     await new Promise((r) => setTimeout(r, 20));

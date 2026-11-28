@@ -5145,11 +5145,30 @@ html[data-ag-cs-style][data-ag-cs-hud-simplified="on"] [data-testid="conversatio
   background: var(--ag-cs-accent);
 }
 
-/* Native titlebar-row toggle button (same row as toggle-aux-sidebar, leftmost) */
+/* Top-right floating toggle bar inside conversation-view (independent of native sidebar titlebar) */
+.ag-cs-rail-float-bar {
+  position: absolute;
+  top: 10px;
+  right: 14px;
+  z-index: 22;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--ag-cs-canvas, var(--background)) 86%, transparent);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+[data-testid="conversation-view"][data-ag-cs-has-rail="open"] .ag-cs-rail-float-bar {
+  background: transparent;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
 .ag-cs-rail-top-toggle {
   position: relative;
-  width: 28px;
-  height: 28px;
+  width: 30px;
+  height: 30px;
   padding: 0;
   border: 0;
   border-radius: 8px;
@@ -5385,7 +5404,43 @@ html[data-ag-cs-style][data-ag-cs-hud-simplified="on"] [data-testid="conversatio
   overflow-y: auto;
   overflow-x: hidden;
   overscroll-behavior: contain;
-  padding: 12px 20px 24px;
+  padding: 46px 20px 24px;
+}
+.ag-cs-rail-img-diff {
+  margin: 4px 0 10px;
+}
+.ag-cs-rail-img-pair {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.ag-cs-rail-img-card {
+  margin: 0;
+  padding: 8px;
+  border-radius: 8px;
+  border: 1px solid var(--ag-cs-border-1);
+  background: color-mix(in srgb, var(--foreground) 3%, transparent);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+}
+.ag-cs-rail-img-card.is-add {
+  border-color: color-mix(in srgb, #16a34a 35%, var(--ag-cs-border-1));
+}
+.ag-cs-rail-img-card.is-del {
+  border-color: color-mix(in srgb, #dc2626 35%, var(--ag-cs-border-1));
+}
+.ag-cs-rail-img-card img {
+  max-width: 100%;
+  max-height: 220px;
+  border-radius: 5px;
+  object-fit: contain;
+  display: block;
+}
+.ag-cs-rail-img-card figcaption {
+  font-size: 11px;
+  color: var(--secondary-foreground);
 }
 
 /* Clean flat hairline-divided sections */
